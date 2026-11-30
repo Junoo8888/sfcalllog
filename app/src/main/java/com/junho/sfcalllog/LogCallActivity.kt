@@ -294,9 +294,24 @@ class LogCallActivity : Activity() {
     }
 
     private fun startAi() {
-        if (!CallSummarizer.isReady(this)) return
+        val prefs = Prefs(this)
+        if (!prefs.aiEnabled) return
+        if (!CallSummarizer.isReady(this)) {
+            aiBox.visibility = View.VISIBLE
+            aiStatus.text = "AI 키가 비어 있어요. 앱 첫 화면 ④에서 클로바·Claude 키를 입력해주세요."
+            aiStatus.setTextColor(Ui.RED)
+            return
+        }
         aiJob = CallSummarizer.get(info) ?: CallSummarizer.start(this, info)
-        if (aiJob == null) return            // 연결 안 된 통화 등
+        if (aiJob == null) {
+            // 너무 짧은 통화는 비용 절약을 위해 AI 생략 — 사용자에게 이유를 보여줌
+            aiBox.visibility = View.VISIBLE
+            aiStatus.text = "통화가 ${info.durationSec}초라 AI 요약을 건너뛰었어요 (${prefs.minAiSeconds}초 미만 생략).\n" +
+                "※ 통화 시간은 신호음 빼고 연결된 시간만 셉니다. 메모는 직접 입력하거나 결과 버튼을 눌러주세요."
+            aiStatus.setTextColor(Ui.SUB)
+            if (memo.text.isBlank()) setAutoMemo(if (info.durationSec <= 5) "부재중" else "")
+            return
+        }
         aiBox.visibility = View.VISIBLE
         pollAi()
     }
