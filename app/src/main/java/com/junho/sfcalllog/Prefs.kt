@@ -86,6 +86,11 @@ class Prefs(context: Context) {
         get() = sp.getString("claudeKey", "") ?: ""
         set(v) = sp.edit().putString("claudeKey", v.trim()).apply()
 
+    /** 서비스 계정 키(sk-ant-svc-)일 때만 필요 */
+    var claudeWorkspace: String
+        get() = sp.getString("claudeWorkspace", "") ?: ""
+        set(v) = sp.edit().putString("claudeWorkspace", v.trim()).apply()
+
     /** 비워두면 기본 모델 */
     var claudeModel: String
         get() = sp.getString("claudeModel", "") ?: ""

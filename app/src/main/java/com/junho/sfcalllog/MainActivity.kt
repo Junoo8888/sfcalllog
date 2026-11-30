@@ -145,6 +145,8 @@ class MainActivity : Activity() {
         aCard.addView(Ui.text(c, "Claude (판정 · 요약 · 어레인지록)", 14f, Ui.TEXT, bold = true), Ui.lp(c, Ui.MATCH, Ui.WRAP, 12))
         val aKey = input("Claude API 키 (sk-ant-…)", prefs.claudeKey, secret = true)
         aCard.addView(aKey, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        val aWs = input("워크스페이스 ID (sk-ant-svc- 키일 때만, wrkspc_…)", prefs.claudeWorkspace, secret = false)
+        aCard.addView(aWs, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
         val aModel = input("모델 (비워두면 ${ClaudeAnalyzer.DEFAULT_MODEL})", prefs.claudeModel, secret = false)
         aCard.addView(aModel, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
         val minSec = input("이보다 짧은 통화는 AI 생략 (초)", prefs.minAiSeconds.toString(), secret = false).apply {
@@ -177,6 +179,7 @@ class MainActivity : Activity() {
             prefs.clovaSecret = cSecret.text.toString()
             prefs.claudeKey = aKey.text.toString()
             prefs.claudeModel = aModel.text.toString()
+            prefs.claudeWorkspace = aWs.text.toString()
             prefs.minAiSeconds = minSec.text.toString().toIntOrNull() ?: 15
             if (prefs.clovaUrl.isEmpty() || prefs.clovaSecret.isEmpty() || prefs.claudeKey.isEmpty()) {
                 toast("클로바 URL·Secret, Claude 키를 모두 입력해주세요"); return@button

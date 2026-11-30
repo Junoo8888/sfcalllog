@@ -389,6 +389,7 @@ $COMMON_RULES
             readTimeout = 120000
             setRequestProperty("x-api-key", p.claudeKey.trim())
             setRequestProperty("anthropic-version", "2023-06-01")
+            p.claudeWorkspace.takeIf { it.isNotBlank() }?.let { setRequestProperty("anthropic-workspace-id", it) }
             setRequestProperty("content-type", "application/json")
         }
         try {
@@ -400,6 +401,7 @@ $COMMON_RULES
                 val msg = try { JSONObject(txt).optJSONObject("error")?.optString("message") ?: txt.take(200) } catch (_: Exception) { txt.take(200) }
                 throw IllegalStateException(when (code) {
                     401 -> "Claude API 키를 확인해주세요 (sk-ant-로 시작하는 값) — $msg"
+                    400 -> if (msg.contains("workspace")) "서비스 계정 키는 워크스페이스 ID가 필요해요. 설정에 wrkspc_… 입력 또는 일반 키(sk-ant-api03-) 사용" else "Claude 요청 오류: $msg"
                     404 -> "Claude 모델 이름을 확인해주세요 — $msg"
                     429 -> "Claude 사용량 한도 초과 — 잠시 후 다시 ($msg)"
                     529, 503 -> "Claude 서버가 혼잡해요 — 잠시 후 다시"
