@@ -53,6 +53,12 @@ class LogCallActivity : Activity() {
     private lateinit var transcriptToggle: TextView
     private lateinit var saveTranscriptBox: android.widget.CheckBox
     private var aiJob: SummaryJob? = null
+    private lateinit var arrangeBox: LinearLayout
+    private lateinit var arrangeInfo: TextView
+    private lateinit var arrangeLogView: TextView
+    private lateinit var arrangeBtnRow: LinearLayout
+    private var arrangeLog: String? = null
+    private var arrangeRunning = false
     private var autoMemo: String = ""
     private var contactName: String? = null
     private var brandSearched = false
@@ -173,6 +179,28 @@ class LogCallActivity : Activity() {
         aiBox.addView(saveTranscriptBox, Ui.lp(c, Ui.MATCH, Ui.WRAP, 4))
         body.addView(aiBox, Ui.lp(c, Ui.MATCH, Ui.WRAP, 24))
 
+        // 어레인지 판정 시 나타나는 영역
+        arrangeBox = Ui.vbox(c, 14).apply {
+            background = Ui.rounded(c, 0xFFFFF8E6.toInt(), 14, 0xFFFFD98A.toInt())
+            visibility = View.GONE
+        }
+        arrangeBox.addView(Ui.text(c, "🗓 어레인지로 판정됨", 15f, 0xFFB26B00.toInt(), bold = true))
+        arrangeInfo = Ui.text(c, "", 14f, Ui.TEXT)
+        arrangeBox.addView(arrangeInfo, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        arrangeBtnRow = Ui.hbox(c)
+        arrangeBtnRow.addView(Ui.button(c, "어레인지록 작성", primary = true) { runArrangeLog() },
+            LinearLayout.LayoutParams(0, Ui.dp(c, 44), 1f))
+        arrangeBtnRow.addView(Ui.button(c, "담당자 정보 → 리드 빈칸 채우기", primary = false) { fillLeadBlanks() },
+            LinearLayout.LayoutParams(0, Ui.dp(c, 44), 1.2f).apply { leftMargin = Ui.dp(c, 8) })
+        arrangeBox.addView(arrangeBtnRow, Ui.lp(c, Ui.MATCH, Ui.WRAP, 10))
+        arrangeLogView = Ui.text(c, "", 13f, Ui.TEXT).apply {
+            visibility = View.GONE
+            setTextIsSelectable(true)
+            setPadding(0, Ui.dp(c, 10), 0, 0)
+        }
+        arrangeBox.addView(arrangeLogView)
+        body.addView(arrangeBox, Ui.lp(c, Ui.MATCH, Ui.WRAP, 12))
+
         // 결과 빠른 선택
         body.addView(Ui.text(c, "통화 결과", 16f, Ui.TEXT, bold = true), Ui.lp(c, Ui.MATCH, Ui.WRAP, 24))
         val chipScroll = HorizontalScrollView(c).apply { isHorizontalScrollBarEnabled = false }
@@ -236,6 +264,7 @@ class LogCallActivity : Activity() {
                     selected = cand
                     renderList()
                     hideKeyboard()
+                    if (aiJob?.result?.isArrange == true && arrangeLog == null && !arrangeRunning) runArrangeLog()
                 }
             }
             val mark = if (isSel) "✓ " else ""
@@ -287,8 +316,10 @@ class LogCallActivity : Activity() {
             return
         }
         val sec = ((job.finishedAt - job.startedAt) / 1000).coerceAtLeast(1)
-        aiStatus.text = "✓ 요약 완료 (${sec}초)" + (if (r.brand.isNotBlank()) " · 들린 브랜드: ${r.brand}" else "") +
+        val split = if (job.sttMs > 0) " · 클로바 ${job.sttMs / 1000}초 + Claude ${job.aiMs / 1000}초" else ""
+        aiStatus.text = "✓ 정리 완료 (총 ${sec}초$split)" + (if (r.brand.isNotBlank()) "\n들린 브랜드: ${r.brand}" else "") +
             "\n아래 메모에 넣었어요. 고칠 부분만 고치세요."
+        if (r.isArrange) showArrange(r)
         // 아직 리드를 못 골랐으면 AI가 들은 브랜드로 자동 검색
         if (selected == null && r.brand.length >= 2 && !brandSearched) {
             brandSearched = true
@@ -303,6 +334,72 @@ class LogCallActivity : Activity() {
             transcriptView.text = r.transcriptText()
             transcriptToggle.visibility = View.VISIBLE
             saveTranscriptBox.visibility = View.VISIBLE
+        }
+    }
+
+    // ───────────── 어레인지 ─────────────
+
+    private fun showArrange(r: CallSummary) {
+        arrangeBox.visibility = View.VISIBLE
+        val conf = (r.arrangeConfidence * 100).toInt()
+        val who = listOf(r.customerName, r.customerTitle, r.customerEmail).filter { it.isNotBlank() }.joinToString(" / ")
+        arrangeInfo.text = buildString {
+            append("AI 확신도 $conf%\n")
+            if (!r.meeting.isEmpty()) append(r.meeting.text()).append("\n")
+            if (who.isNotBlank()) append("- 담당자: ").append(who)
+        }.trim()
+        // 리드가 이미 정해져 있으면 바로 어레인지록 작성 시작
+        if (selected != null) runArrangeLog()
+    }
+
+    private fun runArrangeLog() {
+        val r = aiJob?.result ?: return
+        val target = selected
+        if (target == null) {
+            showStatus("어레인지록을 쓰려면 먼저 리드를 선택해주세요 (세포 이력을 읽어야 해요).", Ui.RED)
+            return
+        }
+        if (arrangeRunning) return
+        arrangeRunning = true
+        arrangeLogView.visibility = View.VISIBLE
+        arrangeLogView.text = "세포 과업 이력 읽고 어레인지록 쓰는 중… (20~40초)"
+        io.execute {
+            val text = try {
+                val history = sf.historyFor(target)
+                ClaudeAnalyzer.arrangeLog(this, history, r)
+            } catch (e: Exception) {
+                "어레인지록 작성 실패: ${e.message}"
+            }
+            runOnUiThread {
+                arrangeRunning = false
+                if (text.startsWith("어레인지록 작성 실패")) {
+                    arrangeLogView.text = text
+                    arrangeLogView.setTextColor(Ui.RED)
+                    return@runOnUiThread
+                }
+                arrangeLog = text
+                arrangeLogView.setTextColor(Ui.TEXT)
+                arrangeLogView.text = text
+                (getSystemService(android.content.ClipboardManager::class.java))
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("어레인지록", text))
+                Toast.makeText(this, "어레인지록 작성 완료 · 클립보드에 복사됨", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun fillLeadBlanks() {
+        val r = aiJob?.result ?: return
+        val target = selected
+        if (target == null || target.type != "Lead") {
+            showStatus("리드를 선택했을 때만 채울 수 있어요.", Ui.RED); return
+        }
+        if (r.customerTitle.isBlank() && r.customerEmail.isBlank()) {
+            showStatus("통화에서 들린 직함·이메일이 없어요.", Ui.SUB); return
+        }
+        io.execute {
+            val msg = try { sf.fillLeadBlanks(target.id, r.customerTitle, r.customerEmail) }
+            catch (e: Exception) { "채우기 실패: ${e.message}" }
+            runOnUiThread { showStatus(msg, if (msg.startsWith("채우기 실패")) Ui.RED else Ui.GREEN) }
         }
     }
 
@@ -428,7 +525,9 @@ class LogCallActivity : Activity() {
         }
         val transcript = aiJob?.result?.takeIf { saveTranscriptBox.isChecked && it.transcript.isNotEmpty() }
             ?.transcriptText()
+        val log = arrangeLog?.takeIf { Prefs(this).includeArrangeLog }
         val description = (memo.text.toString().trim() +
+            (if (log != null) "\n\n$log" else "") +
             (if (transcript != null) "\n\n--- 통화 대화록 (AI 자동 작성) ---\n$transcript" else "")).take(31000)
         saving = true
         saveBtn.isEnabled = false

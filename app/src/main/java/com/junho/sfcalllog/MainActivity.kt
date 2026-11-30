@@ -130,45 +130,64 @@ class MainActivity : Activity() {
         }
 
         // ④ 통화 내용 AI 요약
-        val aCard = card(body, "④ 통화 내용 AI 요약 (화자 구분)")
-        aCard.addView(Ui.text(c, "갤럭시 통화 녹음 → 나/고객 대화록 + 요약 → 세포 메모에 자동 입력", 13f, Ui.SUB))
+        val aCard = card(body, "④ 통화 내용 AI 처리")
+        aCard.addView(Ui.text(c, "갤럭시 통화 녹음 → 클로바(화자 구분) → Claude(요약·어레인지 판정) → 세포 메모 자동 입력", 13f, Ui.SUB))
         val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
         permRow(aCard, "통화 녹음 파일 읽기", granted(audioPerm)) {
             requestPermissions(arrayOf(audioPerm), 3)
         }
-        val gKey = input("Gemini API 키", prefs.geminiKey, secret = true)
-        aCard.addView(gKey, Ui.lp(c, Ui.MATCH, Ui.WRAP, 10))
-        val gModel = input("모델 (비워두면 자동 선택)", prefs.geminiModel, secret = false)
-        aCard.addView(gModel, Ui.lp(c, Ui.MATCH, Ui.WRAP, 8))
-        if (prefs.geminiAutoModel.isNotEmpty() && prefs.geminiModel.isEmpty()) {
-            aCard.addView(Ui.text(c, "자동 선택된 모델: ${prefs.geminiAutoModel}", 12f, Ui.SUB), Ui.lp(c, Ui.MATCH, Ui.WRAP, 4))
+        aCard.addView(Ui.text(c, "클로바 (받아쓰기 + 화자 구분)", 14f, Ui.TEXT, bold = true), Ui.lp(c, Ui.MATCH, Ui.WRAP, 12))
+        val cUrl = input("CLOVA Invoke URL", prefs.clovaUrl, secret = false)
+        aCard.addView(cUrl, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        val cSecret = input("CLOVA Secret Key", prefs.clovaSecret, secret = true)
+        aCard.addView(cSecret, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        aCard.addView(Ui.text(c, "Claude (판정 · 요약 · 어레인지록)", 14f, Ui.TEXT, bold = true), Ui.lp(c, Ui.MATCH, Ui.WRAP, 12))
+        val aKey = input("Claude API 키 (sk-ant-…)", prefs.claudeKey, secret = true)
+        aCard.addView(aKey, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        val aModel = input("모델 (비워두면 ${ClaudeAnalyzer.DEFAULT_MODEL})", prefs.claudeModel, secret = false)
+        aCard.addView(aModel, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        val minSec = input("이보다 짧은 통화는 AI 생략 (초)", prefs.minAiSeconds.toString(), secret = false).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
         }
+        aCard.addView(minSec, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
         val aiSw = Switch(c).apply {
-            text = "통화 끝나면 AI 요약 켜기"
+            text = "통화 끝나면 AI 처리 켜기"
             textSize = 15f
             isChecked = prefs.aiEnabled
             setOnCheckedChangeListener { _, on -> prefs.aiEnabled = on }
         }
         aCard.addView(aiSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 10))
         val trSw = Switch(c).apply {
-            text = "대화록(나/고객)도 만들기 — 느려짐"
+            text = "대화록(나/고객)도 세포에 저장"
             textSize = 14f
             isChecked = prefs.saveTranscript
             setOnCheckedChangeListener { _, on -> prefs.saveTranscript = on }
         }
         aCard.addView(trSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
-        aCard.addView(Ui.text(c, "끄면 요약만 빠르게 (권장). 켜면 화자 구분 대화록까지 세포에 저장.", 12f, Ui.SUB), Ui.lp(c, Ui.MATCH, Ui.WRAP, 2))
-        aCard.addView(Ui.button(c, "저장하고 연결 테스트") { btn ->
-            prefs.geminiKey = gKey.text.toString()
-            prefs.geminiModel = gModel.text.toString()
-            if (prefs.geminiKey.isEmpty()) { toast("Gemini API 키를 입력해주세요"); return@button }
+        val alSw = Switch(c).apply {
+            text = "어레인지면 어레인지록도 과업 메모에 포함"
+            textSize = 14f
+            isChecked = prefs.includeArrangeLog
+            setOnCheckedChangeListener { _, on -> prefs.includeArrangeLog = on }
+        }
+        aCard.addView(alSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        aCard.addView(Ui.button(c, "저장하고 Claude 연결 테스트") { btn ->
+            prefs.clovaUrl = cUrl.text.toString()
+            prefs.clovaSecret = cSecret.text.toString()
+            prefs.claudeKey = aKey.text.toString()
+            prefs.claudeModel = aModel.text.toString()
+            prefs.minAiSeconds = minSec.text.toString().toIntOrNull() ?: 15
+            if (prefs.clovaUrl.isEmpty() || prefs.clovaSecret.isEmpty() || prefs.claudeKey.isEmpty()) {
+                toast("클로바 URL·Secret, Claude 키를 모두 입력해주세요"); return@button
+            }
+            if (!prefs.claudeKey.startsWith("sk-ant-")) toast("Claude 키는 보통 sk-ant- 로 시작해요. 키 ID가 아닌 실제 키인지 확인해주세요")
             btn.isEnabled = false
             java.util.concurrent.Executors.newSingleThreadExecutor().execute {
                 val msg = try {
-                    val m = CallSummarizer.testKey(this)
+                    val r = ClaudeAnalyzer.test(this)
                     prefs.aiEnabled = true
-                    "✓ 연결 성공 · 모델 $m"
+                    "✓ Claude 응답: $r (클로바는 첫 통화 때 확인돼요)"
                 } catch (e: Exception) {
                     "연결 실패: ${e.message}"
                 }

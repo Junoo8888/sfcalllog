@@ -72,6 +72,34 @@ class Prefs(context: Context) {
         get() = sp.getString("geminiAutoModel", "") ?: ""
         set(v) = sp.edit().putString("geminiAutoModel", v).apply()
 
+    // ── 클로바 (받아쓰기 + 화자분리) ──
+    var clovaUrl: String
+        get() = sp.getString("clovaUrl", "") ?: ""
+        set(v) = sp.edit().putString("clovaUrl", v.trim()).apply()
+
+    var clovaSecret: String
+        get() = sp.getString("clovaSecret", "") ?: ""
+        set(v) = sp.edit().putString("clovaSecret", v.trim()).apply()
+
+    // ── Claude (판정·요약·어레인지록) ──
+    var claudeKey: String
+        get() = sp.getString("claudeKey", "") ?: ""
+        set(v) = sp.edit().putString("claudeKey", v.trim()).apply()
+
+    /** 비워두면 기본 모델 */
+    var claudeModel: String
+        get() = sp.getString("claudeModel", "") ?: ""
+        set(v) = sp.edit().putString("claudeModel", v.trim()).apply()
+
+    /** 이보다 짧은 통화는 AI로 보내지 않음 (비용 절약) */
+    var minAiSeconds: Int
+        get() = sp.getInt("minAiSeconds", 15)
+        set(v) = sp.edit().putInt("minAiSeconds", v.coerceIn(0, 600)).apply()
+
+    var includeArrangeLog: Boolean
+        get() = sp.getBoolean("includeArrangeLog", true)
+        set(v) = sp.edit().putBoolean("includeArrangeLog", v).apply()
+
     var saveTranscript: Boolean
         get() = sp.getBoolean("saveTranscript", false)
         set(v) = sp.edit().putBoolean("saveTranscript", v).apply()

@@ -133,9 +133,12 @@ class SalesforceClient(context: Context) {
         }
     }
 
-    private fun request(method: String, url: String, json: String?): String {
+    private fun request(method: String, url0: String, json: String?): String {
+        // 안드로이드 기본 HTTP는 PATCH를 못 보내서 세일즈포스 방식(_HttpMethod)으로 우회
+        val isPatch = method == "PATCH"
+        val url = if (isPatch) url0 + (if (url0.contains("?")) "&" else "?") + "_HttpMethod=PATCH" else url0
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
+            requestMethod = if (isPatch) "POST" else method
             connectTimeout = 15000
             readTimeout = 20000
             setRequestProperty("Authorization", "Bearer " + prefs.accessToken)
@@ -296,6 +299,69 @@ class SalesforceClient(context: Context) {
                 "ORDER BY LastModifiedDate DESC LIMIT 1"
         )
         return if (r.length() > 0) r.getJSONObject(0).getString("Id") else null
+    }
+
+    /** 어레인지록용: 고객의 세포 정보 + 과업 전체를 날짜순 텍스트로 */
+    fun historyFor(c: Candidate): String {
+        val sb = StringBuilder()
+        val id = soqlEscape(c.id)
+        val taskWhere: String
+        when (c.type) {
+            "Lead" -> {
+                query("SELECT Name, Company, Title, Email, Phone, Website, LeadSource, Status, NumberOfEmployees, Description, CreatedDate FROM Lead WHERE Id = '$id'")
+                    .forEachObj { o ->
+                        sb.append("리드: ").append(o.optStr("Company")).append(" / ").append(o.optStr("Name"))
+                        listOf("Title" to "직함", "Email" to "이메일", "Website" to "웹사이트", "LeadSource" to "리드소스",
+                            "Status" to "상태", "NumberOfEmployees" to "직원수", "Description" to "설명")
+                            .forEach { (k, label) -> o.optStr(k).takeIf { it.isNotBlank() && it != "null" }?.let { sb.append("\n- $label: $it") } }
+                        sb.append("\n- 생성일: ").append(o.optStr("CreatedDate").take(10)).append("\n")
+                    }
+                taskWhere = "WhoId = '$id'"
+            }
+            else -> {
+                val acc = soqlEscape(c.accountId ?: c.id)
+                query("SELECT Name, Website, NumberOfEmployees, AnnualRevenue, Description FROM Account WHERE Id = '$acc'")
+                    .forEachObj { o ->
+                        sb.append("계정: ").append(o.optStr("Name"))
+                        listOf("Website" to "웹사이트", "NumberOfEmployees" to "직원수", "AnnualRevenue" to "매출", "Description" to "설명")
+                            .forEach { (k, label) -> o.optStr(k).takeIf { it.isNotBlank() && it != "null" }?.let { sb.append("\n- $label: $it") } }
+                        sb.append("\n")
+                    }
+                query("SELECT Name, Title, Email, Phone FROM Contact WHERE AccountId = '$acc' LIMIT 10").forEachObj { o ->
+                    sb.append("- 연락처: ").append(listOf("Name", "Title", "Email").map { o.optStr(it) }.filter { it.isNotBlank() }.joinToString(" / ")).append("\n")
+                }
+                query("SELECT Name, StageName, LeadSource, Description FROM Opportunity WHERE AccountId = '$acc' ORDER BY CreatedDate DESC LIMIT 3").forEachObj { o ->
+                    sb.append("- 영업기회: ").append(o.optStr("Name")).append(" (").append(o.optStr("StageName")).append(")")
+                    o.optStr("Description").takeIf { it.isNotBlank() }?.let { sb.append(" ").append(it) }
+                    sb.append("\n")
+                }
+                taskWhere = if (c.type == "Contact") "(WhoId = '$id' OR AccountId = '$acc')" else "AccountId = '$acc'"
+            }
+        }
+        sb.append("\n과업 기록 (날짜순):\n")
+        val tasks = query("SELECT CreatedDate, ActivityDate, Subject, Type, Description, Owner.Name FROM Task WHERE $taskWhere ORDER BY CreatedDate ASC LIMIT 200")
+        if (tasks.length() == 0) sb.append("(없음)\n")
+        tasks.forEachObj { o ->
+            val date = o.optStr("ActivityDate").ifBlank { o.optStr("CreatedDate").take(10) }
+            sb.append("- ").append(date).append(" [").append(o.optStr("Subject")).append("] ")
+                .append(o.optStr("Description").replace("\n", " / ").take(1500))
+            o.optJSONObject("Owner")?.optString("Name")?.takeIf { it.isNotBlank() }?.let { sb.append(" (").append(it).append(")") }
+            sb.append("\n")
+        }
+        return sb.toString().take(40000)
+    }
+
+    /** 리드의 직함·이메일이 비어 있을 때만 채움 (기존 값은 절대 덮어쓰지 않음) */
+    fun fillLeadBlanks(leadId: String, title: String, email: String): String {
+        val r = query("SELECT Title, Email FROM Lead WHERE Id = '${soqlEscape(leadId)}'")
+        if (r.length() == 0) return "리드를 찾을 수 없어요"
+        val cur = r.getJSONObject(0)
+        val patch = JSONObject()
+        if (cur.optStr("Title").isBlank() && title.isNotBlank()) patch.put("Title", title.take(128))
+        if (cur.optStr("Email").isBlank() && email.contains("@")) patch.put("Email", email.trim())
+        if (patch.length() == 0) return "이미 값이 있어서 바꾸지 않았어요 (빈칸만 채움)"
+        api("PATCH", "$base/sobjects/Lead/${leadId}", patch.toString())
+        return "✓ 리드에 채움: " + patch.keys().asSequence().joinToString(", ") { if (it == "Title") "직함" else "이메일" }
     }
 
     // ───────────── 변환 도우미 ─────────────

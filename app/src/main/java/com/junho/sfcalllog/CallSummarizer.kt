@@ -5,34 +5,56 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
-/** AI 요약 결과 */
+/** 미팅 어레인지 정보 (어레인지로 판정된 통화) */
+data class MeetingInfo(
+    val datetime: String = "",
+    val type: String = "",
+    val place: String = "",
+    val attendees: String = "",
+    val agenda: String = ""
+) {
+    fun isEmpty() = listOf(datetime, type, place, attendees, agenda).all { it.isBlank() }
+    fun text(): String = listOf(
+        "일시" to datetime, "방식" to type, "장소" to place, "참석자" to attendees, "아젠다" to agenda
+    ).filter { it.second.isNotBlank() }.joinToString("\n") { "- ${it.first}: ${it.second}" }
+}
+
+/** 통화 분석 결과 */
 data class CallSummary(
     val summary: String,
     val result: String,
     val nextAction: String,
-    val transcript: List<Pair<String, String>>,   // (화자, 말)
+    val transcript: List<Pair<String, String>>,   // (나/고객, 말)
     val brand: String = "",
-    val customerName: String = ""
+    val customerName: String = "",
+    val customerTitle: String = "",
+    val customerEmail: String = "",
+    val isArrange: Boolean = false,
+    val arrangeConfidence: Double = 0.0,
+    val meeting: MeetingInfo = MeetingInfo()
 ) {
-    /** 세포 '설명' 칸 맨 위에 들어갈 메모 */
+    /** 세포 과업 '설명' 칸에 들어갈 메모 */
     fun memo(): String = buildString {
         if (result.isNotBlank() && result != "기타") append(result).append("\n")
         append(summary.trim())
         if (nextAction.isNotBlank()) append("\n다음 액션: ").append(nextAction.trim())
+        val who = listOf(customerName, customerTitle, customerEmail).filter { it.isNotBlank() }
+        if (who.isNotEmpty()) append("\n담당자: ").append(who.joinToString(" / "))
+        if (isArrange && !meeting.isEmpty()) append("\n\n[미팅]\n").append(meeting.text())
     }.trim()
 
     fun transcriptText(): String = transcript.joinToString("\n") { "${it.first}: ${it.second}" }
 }
 
-/** 통화 1건의 요약 작업 상태 */
+/** 통화 1건 처리 상태 */
 class SummaryJob {
     val startedAt: Long = System.currentTimeMillis()
     @Volatile var finishedAt: Long = 0L
@@ -40,28 +62,26 @@ class SummaryJob {
     @Volatile var done: Boolean = false
     @Volatile var result: CallSummary? = null
     @Volatile var error: String? = null
+    @Volatile var sttMs: Long = 0L
+    @Volatile var aiMs: Long = 0L
 }
 
 /**
- * 통화 녹음 → (화자 구분된) 대화록 + 세포용 요약
- * 1) 갤럭시 '통화 녹음' 폴더(Recordings/Call)에서 방금 통화 파일을 찾고
- * 2) Gemini에 음성을 보내 나/고객 구분 대화록 + 요약을 JSON으로 받음
+ * 통화 녹음 → [CLOVA Speech: 글자 + 화자분리] → [Claude: 나/고객 구분, 요약, 어레인지 판정, 담당자 추출]
  */
 object CallSummarizer {
     private val io = Executors.newFixedThreadPool(2)
     private val jobs = ConcurrentHashMap<Long, SummaryJob>()
-    private const val API = "https://generativelanguage.googleapis.com"
-    private const val INLINE_LIMIT = 14L * 1024 * 1024
 
     fun isReady(ctx: Context): Boolean {
         val p = Prefs(ctx)
-        return p.aiEnabled && p.geminiKey.isNotBlank()
+        return p.aiEnabled && p.clovaUrl.isNotBlank() && p.clovaSecret.isNotBlank() && p.claudeKey.isNotBlank()
     }
 
     /** 통화가 끝나자마자 백그라운드로 시작 (같은 통화는 한 번만) */
     fun start(ctx: Context, info: CallInfo): SummaryJob? {
         if (!isReady(ctx)) return null
-        if (info.durationSec in 0..4) return null           // 연결 안 됐거나 너무 짧은 통화
+        if (info.durationSec < Prefs(ctx).minAiSeconds) return null   // 너무 짧은 통화는 비용 절약을 위해 건너뜀
         val app = ctx.applicationContext
         jobs[info.dateMillis]?.let { return it }
         val job = SummaryJob()
@@ -70,13 +90,23 @@ object CallSummarizer {
             try {
                 val rec = waitForRecording(app, info, job)
                 if (rec == null) {
-                    job.error = "통화 녹음 파일을 못 찾았어요. 갤럭시 '통화 자동 녹음'이 켜져 있는지, 앱의 '오디오 읽기' 권한이 있는지 확인해주세요."
+                    job.error = "통화 녹음 파일을 못 찾았어요. 갤럭시 '통화 자동 녹음'이 켜져 있는지, 앱의 '통화 녹음 파일 읽기' 권한이 있는지 확인해주세요."
                 } else {
-                    job.status = if (Prefs(app).saveTranscript) "AI가 대화록 + 요약 작성 중…" else "AI가 통화 요약 중…"
-                    job.result = summarize(app, rec)
+                    job.status = "클로바가 받아쓰는 중… (화자 구분)"
+                    val t0 = System.currentTimeMillis()
+                    val segments = ClovaSpeech.recognize(app, rec.uri, rec.name)
+                    job.sttMs = System.currentTimeMillis() - t0
+                    if (segments.isEmpty()) {
+                        job.result = CallSummary("부재중 또는 음성 없음", "부재중", "", emptyList())
+                    } else {
+                        job.status = "Claude가 통화 내용 정리 중…"
+                        val t1 = System.currentTimeMillis()
+                        job.result = ClaudeAnalyzer.analyze(app, segments)
+                        job.aiMs = System.currentTimeMillis() - t1
+                    }
                 }
             } catch (e: Exception) {
-                job.error = "AI 요약 실패: ${e.message}"
+                job.error = "AI 처리 실패: ${e.message}"
             } finally {
                 job.finishedAt = System.currentTimeMillis()
                 job.done = true
@@ -87,9 +117,9 @@ object CallSummarizer {
 
     fun get(info: CallInfo): SummaryJob? = jobs[info.dateMillis]
 
-    // ───────────── 1) 녹음 파일 찾기 ─────────────
+    // ───────────── 녹음 파일 찾기 ─────────────
 
-    private data class Recording(val uri: Uri, val name: String, val mime: String, val size: Long)
+    private data class Recording(val uri: Uri, val name: String, val size: Long)
 
     private fun waitForRecording(ctx: Context, info: CallInfo, job: SummaryJob): Recording? {
         repeat(30) { i ->                     // 저장·인덱싱이 늦을 수 있어 1초 간격, 최대 30초 대기
@@ -108,8 +138,7 @@ object CallSummarizer {
         val endSec = startSec + info.durationSec
         val proj = arrayOf(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.MIME_TYPE, pathCol
+            MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE, pathCol
         )
         return try {
             ctx.contentResolver.query(
@@ -123,13 +152,7 @@ object CallSummarizer {
                     val size = c.getLong(3)
                     if (size <= 0) continue
                     if (modified > endSec + 600) continue      // 너무 늦게 생긴 파일은 다른 통화
-                    val id = c.getLong(0)
-                    return Recording(
-                        ContentUris.withAppendedId(col, id),
-                        c.getString(1) ?: "call.m4a",
-                        c.getString(4) ?: "audio/mp4",
-                        size
-                    )
+                    return Recording(ContentUris.withAppendedId(col, c.getLong(0)), c.getString(1) ?: "call.m4a", size)
                 }
                 null
             }
@@ -137,239 +160,268 @@ object CallSummarizer {
             null
         }
     }
-
-    // ───────────── 2) Gemini로 대화록 + 요약 ─────────────
-
-    private fun prompt(withTranscript: Boolean): String {
-        val transcriptRule = if (withTranscript)
-            "\"transcript\": [{\"speaker\": \"나\" 또는 \"고객\", \"text\": \"말한 내용\"}],"
-        else
-            "\"transcript\": [],   ← 대화록은 쓰지 말 것 (속도 우선, 반드시 빈 배열)"
-        return """
-이 음성은 아임웹(웹사이트 빌더·자사몰 구축 플랫폼) 브랜드전략팀 SDR '나'와 잠재 고객(브랜드·쇼핑몰 담당자) '고객'의 전화 통화 녹음입니다.
-화자는 2명입니다. 아임웹 쪽 사람을 "나", 상대방을 "고객"으로 구분해서 이해하세요.
-
-반드시 아래 JSON 형식으로만, 짧고 빠르게 답하세요.
-{
-  "brand": "고객의 회사명 또는 브랜드명 (통화에서 들린 그대로, 모르면 빈 문자열)",
-  "customer_name": "고객 이름·직함 (들린 경우만, 모르면 빈 문자열)",
-  "summary": "세일즈포스 활동 기록용 요약 2~4줄. 고객 현재 상황(사용 중인 플랫폼, 운영 방식, 고민), 관심도, 결정권자 여부, 합의 사항을 사실 위주로. 통화에 없는 내용은 쓰지 말 것",
-  "result": "다음 중 하나: 부재중 / 타겟 아님, 퀄리파잉 탈락 / 퀄리파잉 탈락 / 기 어레인지 건 / 후속 연락 예정 / 미팅 어레인지 / 담당자 연결 요청 / 자료 발송 요청 / 기타",
-  "next_action": "합의된 다음 액션과 날짜 (없으면 빈 문자열)",
-  $transcriptRule
 }
 
-규칙:
-- 연결음·안내멘트·음성사서함뿐이면 result는 "부재중", summary는 "부재중".
-- 금액·날짜·이름 등 고유명사는 들린 그대로, 불확실하면 (불확실) 표시.
+/** 클로바가 돌려준 발화 1개 */
+data class Segment(val speaker: String, val text: String, val startMs: Long)
+
+/** CLOVA Speech 장문 인식 (로컬 파일 업로드, 동기 방식) */
+object ClovaSpeech {
+    /** 업계 단어를 잘 알아듣게 하는 키워드 (계정이 바뀌어도 앱이 매번 같이 보냄) */
+    private const val BOOST = "아임웹, 카페24, 식스샵, 고도몰, 메이크샵, 자사몰, 스마트스토어, 세일즈포스, 상세페이지, 어레인지, 미팅, 이전, 호스팅, 수수료, 쇼핑몰, 브랜드몰"
+
+    fun recognize(ctx: Context, uri: Uri, fileName: String): List<Segment> {
+        val p = Prefs(ctx)
+        val base = p.clovaUrl.trim().trimEnd('/')
+        val params = JSONObject()
+            .put("language", "ko-KR")
+            .put("completion", "sync")
+            .put("wordAlignment", false)
+            .put("fullText", true)
+            .put("noiseFiltering", true)
+            .put("diarization", JSONObject().put("enable", true).put("speakerCountMin", 2).put("speakerCountMax", 2))
+            .put("boostings", JSONArray().put(JSONObject().put("words", BOOST)))
+
+        val boundary = "----sfcalllog" + System.currentTimeMillis()
+        val conn = (URL("$base/recognizer/upload").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 20000
+            readTimeout = 300000          // 긴 통화는 인식에 시간이 걸릴 수 있음
+            setChunkedStreamingMode(64 * 1024)
+            setRequestProperty("X-CLOVASPEECH-API-KEY", p.clovaSecret.trim())
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+        try {
+            DataOutputStream(conn.outputStream).use { out ->
+                fun line(s: String) = out.write((s + "\r\n").toByteArray(Charsets.UTF_8))
+                line("--$boundary")
+                line("Content-Disposition: form-data; name=\"params\"")
+                line("Content-Type: application/json; charset=UTF-8")
+                line("")
+                line(params.toString())
+                line("--$boundary")
+                line("Content-Disposition: form-data; name=\"media\"; filename=\"${fileName.replace("\"", "")}\"")
+                line("Content-Type: application/octet-stream")
+                line("")
+                ctx.contentResolver.openInputStream(uri)?.use { it.copyTo(out) }
+                    ?: throw IllegalStateException("녹음 파일을 열 수 없어요")
+                line("")
+                line("--$boundary--")
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                val msg = try { JSONObject(body).optString("message", body.take(200)) } catch (_: Exception) { body.take(200) }
+                throw IllegalStateException(when (code) {
+                    401, 403 -> "클로바 Secret Key를 확인해주세요 ($msg)"
+                    404 -> "클로바 Invoke URL을 확인해주세요 ($msg)"
+                    else -> "클로바 오류 $code: $msg"
+                })
+            }
+            val o = JSONObject(body)
+            val result = o.optString("result")
+            if (result.isNotEmpty() && result != "COMPLETED") {
+                throw IllegalStateException("클로바 인식 실패: ${o.optString("message", result)}")
+            }
+            val segs = mutableListOf<Segment>()
+            o.optJSONArray("segments")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optJSONObject(i) ?: continue
+                    val text = s.optString("text").trim()
+                    if (text.isEmpty()) continue
+                    val spk = s.optJSONObject("speaker")
+                    val label = spk?.optString("name")?.takeIf { it.isNotBlank() }
+                        ?: spk?.optString("label")?.takeIf { it.isNotBlank() } ?: "?"
+                    segs += Segment(label, text, s.optLong("start"))
+                }
+            }
+            if (segs.isEmpty() && o.optString("text").isNotBlank()) segs += Segment("?", o.optString("text"), 0)
+            return segs
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+/** Claude 호출 (Anthropic Messages API) */
+object ClaudeAnalyzer {
+    private const val API = "https://api.anthropic.com/v1/messages"
+    const val DEFAULT_MODEL = "claude-sonnet-5-5"
+
+    private val RESULTS = listOf(
+        "부재중", "타겟 아님, 퀄리파잉 탈락", "퀄리파잉 탈락", "기 어레인지 건", "후속 연락 예정",
+        "미팅 어레인지", "담당자 연결 요청", "자료 발송 요청", "기타"
+    )
+
+    private val COMMON_RULES = """
+- 음성 인식 오류 교정: 카페 14/64/입사 → 카페24, 아이맵/im앱/im맵/아이웹 → 아임웹(우리 회사), 드럽 → 드롭 등. 확신 없는 고유명사는 "(추정)"을 붙인다.
+- 고객 발언과 우리 측(아임웹) 발언을 반드시 구분한다. 우리 측 추측·일반론을 고객 사실처럼 쓰지 않는다.
+- 해석이나 요약 라벨을 고객 말처럼 쓰지 않는다. 원래 맥락을 유지한다.
+- 애매한 수치/표현은 단정하지 말고 "확인 필요"로 남긴다.
+- 말투: "~함", "~했음", "~라고 함" 같은 줄임체.
 """.trimIndent()
-    }
 
-    private fun summarize(ctx: Context, rec: Recording): CallSummary {
-        val prefs = Prefs(ctx)
-        val key = prefs.geminiKey
-        val model = resolveModel(ctx)
-        val bytes = ctx.contentResolver.openInputStream(rec.uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("녹음 파일을 열 수 없어요")
+    /** 1차 분석: 나/고객 구분, 요약, 결과 분류, 어레인지 판정, 담당자·미팅 정보 추출 */
+    fun analyze(ctx: Context, segments: List<Segment>): CallSummary {
+        val speakers = segments.map { it.speaker }.distinct()
+        val transcript = segments.joinToString("\n") { "[${it.speaker}] ${it.text}" }
+        val system = """
+너는 아임웹(웹사이트 빌더·자사몰 구축 플랫폼) 브랜드전략팀 SDR의 통화 기록 담당이다.
+입력은 CLOVA Speech가 받아쓰고 화자를 ${speakers.joinToString("/")}로 나눈 전화 통화 대화록이다.
+아임웹 쪽 사람(SDR)을 "나", 상대방을 "고객"으로 판별한다. 화자 라벨이 섞여 보이면 문맥으로 판단한다.
 
-        val withTranscript = prefs.saveTranscript
-        val mimes = linkedSetOf(normalizeMime(rec.mime, rec.name), "audio/mp4", "audio/m4a", "audio/aac")
-        var lastErr: Exception? = null
-        var useThinkingCfg = true
-        var uploadedUri: String? = null
-        var attempts = 0
-        val mimeList = mimes.toMutableList()
-        var mi = 0
-        while (mi < mimeList.size && attempts < 6) {
-            attempts++
-            val mime = mimeList[mi]
-            try {
-                val audioPart = if (bytes.size <= INLINE_LIMIT) {
-                    JSONObject().put("inline_data", JSONObject()
-                        .put("mime_type", mime)
-                        .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)))
-                } else {
-                    val uri = uploadedUri ?: uploadFile(key, bytes, mime).also { uploadedUri = it }
-                    JSONObject().put("file_data", JSONObject().put("mime_type", mime).put("file_uri", uri))
-                }
-                val gen = JSONObject()
-                    .put("responseMimeType", "application/json")
-                    .put("temperature", 0.2)
-                if (useThinkingCfg) thinkingConfig(model)?.let { gen.put("thinkingConfig", it) }
-                val body = JSONObject()
-                    .put("contents", JSONArray().put(JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(audioPart).put(JSONObject().put("text", prompt(withTranscript))))))
-                    .put("generationConfig", gen)
-                val res = http("POST", "$API/v1beta/models/$model:generateContent", key, body.toString())
-                return parse(res)
-            } catch (e: HttpError) {
-                lastErr = e
-                if (e.code != 400) throw e
-                // 400: 생각(thinking) 설정 미지원이면 그 설정만 빼고 재시도, 아니면 다른 MIME으로
-                if (useThinkingCfg && (e.message ?: "").contains("think", ignoreCase = true)) {
-                    useThinkingCfg = false
-                } else {
-                    mi++
-                    uploadedUri = null
-                }
-            }
-        }
-        throw lastErr ?: IllegalStateException("알 수 없는 오류")
-    }
+원칙:
+$COMMON_RULES
 
-    /** 속도 최우선: 모델의 '생각' 단계를 최소화 */
-    private fun thinkingConfig(model: String): JSONObject? = when {
-        model.contains("2.5-flash") -> JSONObject().put("thinkingBudget", 0)
-        Regex("gemini-[3-9]").containsMatchIn(model) -> JSONObject().put("thinkingLevel", "low")
-        else -> null
-    }
+반드시 아래 JSON 하나만 출력한다. 설명·코드블록 없이.
+{
+  "me_speaker": "나에 해당하는 화자 라벨 (${speakers.joinToString(" 또는 ")})",
+  "brand": "고객 브랜드명 (들린 그대로, 모르면 빈 문자열)",
+  "company": "고객 법인명 (들린 경우만)",
+  "customer_name": "고객 이름 (들린 경우만)",
+  "customer_title": "고객 직함 (들린 경우만)",
+  "customer_email": "고객 이메일 (들린 경우만)",
+  "result": "${RESULTS.joinToString(" / ")} 중 하나",
+  "summary": "세일즈포스 과업 메모용 2~4줄. 고객 현황(사용 플랫폼, 운영 방식), 고민, 관심도, 결정권자 여부, 합의 사항",
+  "next_action": "합의된 다음 액션과 날짜 (없으면 빈 문자열)",
+  "is_arrange": true 또는 false (고객이 아임웹과의 미팅/화상미팅/방문에 동의하고 일시가 잡혔거나 잡기로 한 경우만 true),
+  "arrange_confidence": 0.0~1.0,
+  "meeting": {"datetime": "YYYY-MM-DD HH:mm 또는 들린 그대로", "type": "방문/화상/유선/미정", "place": "", "attendees": "", "agenda": ""}
+}
+""".trimIndent()
 
-    private fun normalizeMime(mime: String, name: String): String = when {
-        name.endsWith(".m4a", true) -> "audio/mp4"
-        name.endsWith(".mp3", true) -> "audio/mp3"
-        name.endsWith(".amr", true) -> "audio/amr"
-        name.endsWith(".ogg", true) -> "audio/ogg"
-        name.endsWith(".wav", true) -> "audio/wav"
-        else -> mime
-    }
-
-    private fun parse(res: String): CallSummary {
-        val parts = JSONObject(res).optJSONArray("candidates")?.optJSONObject(0)
-            ?.optJSONObject("content")?.optJSONArray("parts")
-            ?: throw IllegalStateException("AI 응답이 비어 있어요: ${res.take(200)}")
-        val text = buildString {
-            for (i in 0 until parts.length()) {
-                val p = parts.optJSONObject(i) ?: continue
-                if (p.optBoolean("thought", false)) continue
-                append(p.optString("text", ""))
-            }
-        }.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        val o = JSONObject(text)
-        val t = mutableListOf<Pair<String, String>>()
-        o.optJSONArray("transcript")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val x = arr.optJSONObject(i) ?: continue
-                t += x.optString("speaker", "?") to x.optString("text", "")
-            }
-        }
+        val text = call(ctx, system, "통화 대화록:\n$transcript", 1500)
+        val o = parseJson(text)
+        val me = o.optString("me_speaker")
+        val t = segments.map { (if (it.speaker == me) "나" else "고객") to it.text }
+        val m = o.optJSONObject("meeting")
+        val result = o.optString("result").takeIf { it in RESULTS } ?: o.optString("result")
         return CallSummary(
-            o.optString("summary", ""), o.optString("result", ""), o.optString("next_action", ""), t,
-            o.optString("brand", "").trim(), o.optString("customer_name", "").trim()
+            summary = o.optString("summary"),
+            result = result,
+            nextAction = o.optString("next_action"),
+            transcript = t,
+            brand = o.optString("brand").ifBlank { o.optString("company") },
+            customerName = o.optString("customer_name"),
+            customerTitle = o.optString("customer_title"),
+            customerEmail = o.optString("customer_email"),
+            isArrange = o.optBoolean("is_arrange", false),
+            arrangeConfidence = o.optDouble("arrange_confidence", 0.0),
+            meeting = MeetingInfo(
+                m?.optString("datetime").orEmpty(), m?.optString("type").orEmpty(),
+                m?.optString("place").orEmpty(), m?.optString("attendees").orEmpty(), m?.optString("agenda").orEmpty()
+            )
         )
     }
 
-    /** 모델 자동 선택: 설정값 → 저장된 값 → 사용 가능한 최신 flash 모델 */
-    private fun resolveModel(ctx: Context): String {
-        val prefs = Prefs(ctx)
-        prefs.geminiModel.trim().takeIf { it.isNotEmpty() }?.let { return it.removePrefix("models/") }
-        prefs.geminiAutoModel.takeIf { it.isNotEmpty() }?.let { return it }
-        val list = JSONObject(http("GET", "$API/v1beta/models?pageSize=200", prefs.geminiKey, null))
-            .optJSONArray("models") ?: JSONArray()
-        val bad = listOf("lite", "image", "tts", "live", "transcribe", "embedding", "audio", "exp", "learnlm", "robotics", "computer")
-        val re = Regex("gemini-(\\d+(?:\\.\\d+)?)-flash")
-        var best: String? = null
-        var bestScore = -1.0
-        for (i in 0 until list.length()) {
-            val m = list.optJSONObject(i) ?: continue
-            val name = m.optString("name").removePrefix("models/")
-            val methods = m.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
-            if (!methods.contains("generateContent")) continue
-            if (bad.any { name.contains(it) }) continue
-            val v = re.find(name)?.groupValues?.get(1)?.toDoubleOrNull() ?: continue
-            val score = v * 10 - (if (name.contains("preview")) 1 else 0) - (if (Regex("-\\d{3}$").containsMatchIn(name)) 0.5 else 0.0)
-            if (score > bestScore) { bestScore = score; best = name }
+    /** 2차: 세포 이력 + 이번 통화로 팀 양식 [미팅 어레인지 로그] 작성 */
+    fun arrangeLog(ctx: Context, sfHistory: String, summary: CallSummary): String {
+        val system = """
+너는 아임웹 SDR이 미팅을 잡은 뒤 AE에게 넘기는 [미팅 어레인지 로그]를 쓴다.
+AE가 최대한 많은 정보로 미팅을 준비할 수 있게, 그동안의 소통 맥락에 공백이 생기지 않도록 쓴다.
+
+작성 원칙:
+$COMMON_RULES
+- 정보가 없거나 불확실한 칸은 공란. 추측으로 채우지 않는다.
+- 모든 내용은 출처가 있어야 한다 (세일즈포스 날짜별 과업, 이번 통화).
+- 특정 인물 이야기를 회사 전체로 일반화하지 않는다.
+- 어레인지 경로는 세일즈포스 과업을 날짜순으로 빠짐없이 (부재중, 통화, 메일, 비짓, 거절, 재연락, 일정 변경까지) + 이번 통화.
+
+양식 (그대로, 마크다운 없이 텍스트로):
+[미팅 어레인지 로그]
+
+- 사전리서치
+    - 기업명:
+    - 직원수:
+    - 매출액/영업이익:
+    - 투자 현황:
+    - 카카오 플친 수:
+    - 인스타 팔로워 수:
+- 미팅 참석자
+    - 이름:
+    - 직무/직책:
+    - 페르소나:
+    - 어레인지 경로:
+- 미팅 기대치(고객과 합의된 미팅 아젠다)
+    - 일시:
+    - 아젠다:
+    - 고객이 축소/제외 요청한 것:
+    - 미팅의 전제:
+- 현황 및 페인포인트 or 후킹 메시지
+    - 현황:
+    - 페인포인트:
+    - 후킹 메시지:
+- SDR이 생각한 세일즈포인트 (스터디용)
+    - 미팅 목표:
+    - 공략 대상:
+    - 연결 흐름:
+    - 하지 말아야 할 것:
+    - AE가 사실관계를 맞춰야 할 우리 측 발언:
+""".trimIndent()
+        val user = buildString {
+            append("## 세일즈포스 기록\n").append(sfHistory.ifBlank { "(기록 없음)" }).append("\n\n")
+            append("## 이번 통화 요약\n").append(summary.memo()).append("\n\n")
+            append("## 이번 통화 대화록\n").append(summary.transcriptText().take(30000))
         }
-        val chosen = best ?: "gemini-2.5-flash"
-        prefs.geminiAutoModel = chosen
-        return chosen
+        return call(ctx, system, user, 2500).trim()
     }
 
-    /** 14MB 넘는 긴 통화: Files API로 올리고 주소로 전달 */
-    private fun uploadFile(key: String, bytes: ByteArray, mime: String): String {
-        val start = (URL("$API/upload/v1beta/files").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            setRequestProperty("x-goog-api-key", key)
-            setRequestProperty("X-Goog-Upload-Protocol", "resumable")
-            setRequestProperty("X-Goog-Upload-Command", "start")
-            setRequestProperty("X-Goog-Upload-Header-Content-Length", bytes.size.toString())
-            setRequestProperty("X-Goog-Upload-Header-Content-Type", mime)
-            setRequestProperty("Content-Type", "application/json")
-        }
-        val uploadUrl = try {
-            start.outputStream.use { it.write("""{"file":{"display_name":"call"}}""".toByteArray()) }
-            if (start.responseCode !in 200..299) throw HttpError(start.responseCode, readErr(start))
-            start.getHeaderField("x-goog-upload-url") ?: throw IllegalStateException("업로드 주소 없음")
-        } finally { start.disconnect() }
+    /** 설정 화면 '연결 테스트' */
+    fun test(ctx: Context): String {
+        val r = call(ctx, "짧게 답한다.", "'연결 성공'이라고만 답해줘.", 20)
+        return r.trim().take(40)
+    }
 
-        val up = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+    private fun call(ctx: Context, system: String, user: String, maxTokens: Int): String {
+        val p = Prefs(ctx)
+        val body = JSONObject()
+            .put("model", p.claudeModel.ifBlank { DEFAULT_MODEL })
+            .put("max_tokens", maxTokens)
+            .put("system", system)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
+        val conn = (URL(API).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 20000
-            readTimeout = 180000
-            setFixedLengthStreamingMode(bytes.size)
-            setRequestProperty("X-Goog-Upload-Offset", "0")
-            setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
-        }
-        val fileJson = try {
-            up.outputStream.use { it.write(bytes) }
-            if (up.responseCode !in 200..299) throw HttpError(up.responseCode, readErr(up))
-            JSONObject(up.inputStream.bufferedReader().use { it.readText() }).getJSONObject("file")
-        } finally { up.disconnect() }
-
-        // 처리 완료(ACTIVE)까지 대기
-        var f = fileJson
-        repeat(30) {
-            if (f.optString("state") != "PROCESSING") return f.getString("uri")
-            Thread.sleep(2000)
-            f = JSONObject(http("GET", "$API/v1beta/${f.getString("name")}", key, null))
-        }
-        return f.getString("uri")
-    }
-
-    class HttpError(val code: Int, msg: String) : Exception(msg)
-
-    private fun readErr(c: HttpURLConnection): String {
-        val t = c.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-        return try {
-            JSONObject(t).optJSONObject("error")?.optString("message")?.takeIf { it.isNotEmpty() } ?: "HTTP ${c.responseCode}"
-        } catch (_: Exception) { "HTTP ${c.responseCode}: ${t.take(200)}" }
-    }
-
-    private fun http(method: String, url: String, key: String, json: String?): String {
-        val c = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 20000
-            readTimeout = 180000
-            setRequestProperty("x-goog-api-key", key)
-            if (json != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            }
+            readTimeout = 120000
+            setRequestProperty("x-api-key", p.claudeKey.trim())
+            setRequestProperty("anthropic-version", "2023-06-01")
+            setRequestProperty("content-type", "application/json")
         }
         try {
-            if (json != null) c.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-            val code = c.responseCode
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val txt = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             if (code !in 200..299) {
-                val msg = readErr(c)
-                throw HttpError(code, when (code) {
-                    400 -> "요청 형식 오류: $msg"
-                    401, 403 -> "Gemini API 키를 확인해주세요 ($msg)"
-                    404 -> "모델을 찾을 수 없어요 ($msg)"
-                    429 -> "사용량 한도 초과 — 잠시 후 다시 시도 ($msg)"
-                    else -> msg
+                val msg = try { JSONObject(txt).optJSONObject("error")?.optString("message") ?: txt.take(200) } catch (_: Exception) { txt.take(200) }
+                throw IllegalStateException(when (code) {
+                    401 -> "Claude API 키를 확인해주세요 (sk-ant-로 시작하는 값) — $msg"
+                    404 -> "Claude 모델 이름을 확인해주세요 — $msg"
+                    429 -> "Claude 사용량 한도 초과 — 잠시 후 다시 ($msg)"
+                    529, 503 -> "Claude 서버가 혼잡해요 — 잠시 후 다시"
+                    else -> "Claude 오류 $code: $msg"
                 })
             }
-            return c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val content = JSONObject(txt).optJSONArray("content") ?: JSONArray()
+            return buildString {
+                for (i in 0 until content.length()) {
+                    val c = content.optJSONObject(i) ?: continue
+                    if (c.optString("type") == "text") append(c.optString("text"))
+                }
+            }
         } finally {
-            c.disconnect()
+            conn.disconnect()
         }
     }
 
-    /** 설정 화면 '연결 테스트'용: 키가 유효한지 + 쓸 모델 확인 */
-    fun testKey(ctx: Context): String {
-        Prefs(ctx).geminiAutoModel = ""
-        return resolveModel(ctx)
+    private fun parseJson(text: String): JSONObject {
+        val s = text.indexOf('{')
+        val e = text.lastIndexOf('}')
+        if (s < 0 || e <= s) throw IllegalStateException("Claude 응답을 읽지 못했어요: ${text.take(150)}")
+        return JSONObject(text.substring(s, e + 1))
     }
 }
