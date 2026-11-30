@@ -11,8 +11,8 @@ android {
         applicationId = "com.junho.sfcalllog"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "3.0.1"
+        versionCode = 6
+        versionName = "3.1"
     }
 
     // 고정 서명키: 업데이트할 때 앱을 지우지 않고 덮어 설치할 수 있게 함

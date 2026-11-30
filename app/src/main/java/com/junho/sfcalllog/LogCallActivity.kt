@@ -321,9 +321,10 @@ class LogCallActivity : Activity() {
             "\n아래 메모에 넣었어요. 고칠 부분만 고치세요."
         if (r.isArrange) showArrange(r)
         // 아직 리드를 못 골랐으면 AI가 들은 브랜드로 자동 검색
-        if (selected == null && r.brand.length >= 2 && !brandSearched) {
+        val brandTerm = r.brand.replace("(추정)", "").replace("추정", "").trim()
+        if (selected == null && brandTerm.length >= 2 && !brandSearched) {
             brandSearched = true
-            autoSearch(listOf(r.brand), "🤖 AI가 들은 '${r.brand}'")
+            autoSearch(listOf(brandTerm), "🤖 AI가 들은 '${r.brand}'")
         }
         aiStatus.setTextColor(Ui.GREEN)
         // 사용자가 메모를 직접 쓰고 있었다면 덮어쓰지 않고 뒤에 붙임
@@ -366,7 +367,7 @@ class LogCallActivity : Activity() {
         io.execute {
             val text = try {
                 val history = sf.historyFor(target)
-                ClaudeAnalyzer.arrangeLog(this, history, r)
+                ClaudeAnalyzer.arrangeLog(this, history, r, info.dateMillis)
             } catch (e: Exception) {
                 "어레인지록 작성 실패: ${e.message}"
             }

@@ -101,7 +101,7 @@ object CallSummarizer {
                     } else {
                         job.status = "Claude가 통화 내용 정리 중…"
                         val t1 = System.currentTimeMillis()
-                        job.result = ClaudeAnalyzer.analyze(app, segments)
+                        job.result = ClaudeAnalyzer.analyze(app, segments, info.dateMillis)
                         job.aiMs = System.currentTimeMillis() - t1
                     }
                 }
@@ -265,7 +265,7 @@ object ClaudeAnalyzer {
 """.trimIndent()
 
     /** 1차 분석: 나/고객 구분, 요약, 결과 분류, 어레인지 판정, 담당자·미팅 정보 추출 */
-    fun analyze(ctx: Context, segments: List<Segment>): CallSummary {
+    fun analyze(ctx: Context, segments: List<Segment>, callMillis: Long = System.currentTimeMillis()): CallSummary {
         val speakers = segments.map { it.speaker }.distinct()
         val transcript = segments.joinToString("\n") { "[${it.speaker}] ${it.text}" }
         val system = """
@@ -279,21 +279,22 @@ $COMMON_RULES
 반드시 아래 JSON 하나만 출력한다. 설명·코드블록 없이.
 {
   "me_speaker": "나에 해당하는 화자 라벨 (${speakers.joinToString(" 또는 ")})",
-  "brand": "고객 브랜드명 (들린 그대로, 모르면 빈 문자열)",
+  "brand": "고객 브랜드명 (들린 그대로. 직접 언급이 없으면 이메일 도메인·사이트 주소 등 단서로 추정하고 '(추정)'을 붙임. 단서도 없으면 빈 문자열)",
   "company": "고객 법인명 (들린 경우만)",
   "customer_name": "고객 이름 (들린 경우만)",
   "customer_title": "고객 직함 (들린 경우만)",
   "customer_email": "고객 이메일 (들린 경우만)",
   "result": "${RESULTS.joinToString(" / ")} 중 하나",
-  "summary": "세일즈포스 과업 메모용 2~4줄. 고객 현황(사용 플랫폼, 운영 방식), 고민, 관심도, 결정권자 여부, 합의 사항",
+  "summary": "세일즈포스 과업 메모용 2~4줄, 줄당 60자 안팎으로 짧게. 고객 현황(사용 플랫폼, 운영 방식), 고민, 관심도, 결정권자 여부, 합의 사항",
   "next_action": "합의된 다음 액션과 날짜 (없으면 빈 문자열)",
   "is_arrange": true 또는 false (고객이 아임웹과의 미팅/화상미팅/방문에 동의하고 일시가 잡혔거나 잡기로 한 경우만 true),
   "arrange_confidence": 0.0~1.0,
-  "meeting": {"datetime": "YYYY-MM-DD HH:mm 또는 들린 그대로", "type": "방문/화상/유선/미정", "place": "", "attendees": "", "agenda": ""}
+  "meeting": {"datetime": "YYYY-MM-DD HH:mm (통화 일시 기준으로 '다음주 화요일' 같은 표현을 실제 날짜로 계산. 계산이 애매하면 들린 그대로 + '확인 필요')", "type": "방문/화상/유선/미정", "place": "", "attendees": "", "agenda": ""}
 }
 """.trimIndent()
 
-        val text = call(ctx, system, "통화 대화록:\n$transcript", 1500)
+        val callDate = java.text.SimpleDateFormat("yyyy-MM-dd(E) HH:mm", java.util.Locale.KOREA).format(java.util.Date(callMillis))
+        val text = call(ctx, system, "통화 일시: $callDate\n\n통화 대화록:\n$transcript", 4000)
         val o = parseJson(text)
         val me = o.optString("me_speaker")
         val t = segments.map { (if (it.speaker == me) "나" else "고객") to it.text }
@@ -318,7 +319,7 @@ $COMMON_RULES
     }
 
     /** 2차: 세포 이력 + 이번 통화로 팀 양식 [미팅 어레인지 로그] 작성 */
-    fun arrangeLog(ctx: Context, sfHistory: String, summary: CallSummary): String {
+    fun arrangeLog(ctx: Context, sfHistory: String, summary: CallSummary, callMillis: Long = System.currentTimeMillis()): String {
         val system = """
 너는 아임웹 SDR이 미팅을 잡은 뒤 AE에게 넘기는 [미팅 어레인지 로그]를 쓴다.
 AE가 최대한 많은 정보로 미팅을 준비할 수 있게, 그동안의 소통 맥락에 공백이 생기지 않도록 쓴다.
@@ -363,10 +364,11 @@ $COMMON_RULES
 """.trimIndent()
         val user = buildString {
             append("## 세일즈포스 기록\n").append(sfHistory.ifBlank { "(기록 없음)" }).append("\n\n")
+            append("## 이번 통화 일시\n").append(java.text.SimpleDateFormat("yyyy-MM-dd(E) HH:mm", java.util.Locale.KOREA).format(java.util.Date(callMillis))).append("\n\n")
             append("## 이번 통화 요약\n").append(summary.memo()).append("\n\n")
             append("## 이번 통화 대화록\n").append(summary.transcriptText().take(30000))
         }
-        return call(ctx, system, user, 2500).trim()
+        return call(ctx, system, user, 8000).trim()
     }
 
     /** 설정 화면 '연결 테스트' */
@@ -386,7 +388,7 @@ $COMMON_RULES
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 20000
-            readTimeout = 120000
+            readTimeout = 180000
             setRequestProperty("x-api-key", p.claudeKey.trim())
             setRequestProperty("anthropic-version", "2023-06-01")
             p.claudeWorkspace.takeIf { it.isNotBlank() }?.let { setRequestProperty("anthropic-workspace-id", it) }
