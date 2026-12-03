@@ -120,6 +120,36 @@ class SalesforceClient(context: Context) {
 
     fun recordUrl(id: String) = prefs.instanceUrl + "/" + id
 
+    /** 결과가 2,000건을 넘어도 끝까지 가져옴 */
+    fun queryAll(soql: String, maxRecords: Int = 20000): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        var body = JSONObject(api("GET", "$base/query?q=" + enc(soql), null))
+        while (true) {
+            body.optJSONArray("records")?.forEachObj { out += it }
+            val next = body.optString("nextRecordsUrl", "")
+            if (body.optBoolean("done", true) || next.isEmpty() || out.size >= maxRecords) break
+            body = JSONObject(api("GET", prefs.instanceUrl + next, null))
+        }
+        return out
+    }
+
+    /** 로그인한 사용자 ID (콜 캘린더·목표 페이지용) */
+    fun myUserId(): String {
+        prefs.userId.takeIf { it.isNotEmpty() }?.let { return it }
+        val me = JSONObject(api("GET", prefs.instanceUrl + "/services/oauth2/userinfo", null))
+        val id = me.optString("user_id")
+        if (id.isNotEmpty()) prefs.userId = id
+        return id
+    }
+
+    /** 과업 설명 뒤에 내용 추가 (요약 전에 먼저 등록한 경우) */
+    fun appendTaskDescription(taskId: String, add: String) {
+        val r = query("SELECT Description FROM Task WHERE Id = '${soqlEscape(taskId)}'")
+        val cur = if (r.length() > 0) r.getJSONObject(0).optStr("Description") else ""
+        val merged = (if (cur.isBlank()) add else cur.trimEnd() + "\n\n" + add).take(31000)
+        api("PATCH", "$base/sobjects/Task/$taskId", JSONObject().put("Description", merged).toString())
+    }
+
     /** 401(토큰 만료)이면 자동으로 갱신하고 한 번 더 시도 */
     private fun api(method: String, url: String, json: String?): String {
         if (prefs.accessToken.isEmpty()) refreshAccessToken()

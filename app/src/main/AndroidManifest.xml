@@ -55,6 +55,12 @@
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity android:name=".CallListActivity" android:exported="false" />
+        <activity android:name=".CallDetailActivity" android:exported="false" />
+        <activity android:name=".CallCalendarActivity" android:exported="false" />
+        <activity android:name=".GoalActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <receiver
             android:name=".CallStateReceiver"
             android:exported="true">

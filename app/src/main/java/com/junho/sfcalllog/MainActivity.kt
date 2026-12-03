@@ -54,6 +54,18 @@ class MainActivity : Activity() {
         body.addView(Ui.text(c, "세포 콜로그", 26f, Ui.TEXT, bold = true))
         body.addView(Ui.text(c, "통화가 끝나면 세일즈포스에 바로 기록", 14f, Ui.SUB), Ui.lp(c, Ui.MATCH, Ui.WRAP, 4))
 
+        // 바로가기
+        val unreg = try { CallStore.all(c).count { it.status == CallRecord.STATUS_NEW && System.currentTimeMillis() - it.id < 7 * 86400_000L } } catch (_: Exception) { 0 }
+        val nav = Ui.hbox(c)
+        nav.addView(Ui.button(c, "📋 콜 리스트" + if (unreg > 0) " ($unreg)" else "") { startActivity(Intent(c, CallListActivity::class.java)) },
+            LinearLayout.LayoutParams(0, Ui.dp(c, 52), 1f))
+        nav.addView(Ui.button(c, "📅 캘린더", primary = false) { startActivity(Intent(c, CallCalendarActivity::class.java)) },
+            LinearLayout.LayoutParams(0, Ui.dp(c, 52), 1f).apply { leftMargin = Ui.dp(c, 8) })
+        nav.addView(Ui.button(c, "🎯 목표", primary = false) { startActivity(Intent(c, GoalActivity::class.java)) },
+            LinearLayout.LayoutParams(0, Ui.dp(c, 52), 1f).apply { leftMargin = Ui.dp(c, 8) })
+        body.addView(nav, Ui.lp(c, Ui.MATCH, Ui.WRAP, 16))
+        if (unreg > 0) body.addView(Ui.text(c, "⚠ 최근 7일 세포 미등록 통화 ${unreg}건", 13f, Ui.RED), Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+
         // ① 세일즈포스 연결
         val sfCard = card(body, "① 세일즈포스 연결")
         if (prefs.isLoggedIn) {
@@ -160,20 +172,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.aiEnabled = on }
         }
         aCard.addView(aiSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 10))
-        val trSw = Switch(c).apply {
-            text = "대화록(나/고객)도 세포에 저장"
-            textSize = 14f
-            isChecked = prefs.saveTranscript
-            setOnCheckedChangeListener { _, on -> prefs.saveTranscript = on }
-        }
-        aCard.addView(trSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
-        val alSw = Switch(c).apply {
-            text = "어레인지면 어레인지록도 과업 메모에 포함"
-            textSize = 14f
-            isChecked = prefs.includeArrangeLog
-            setOnCheckedChangeListener { _, on -> prefs.includeArrangeLog = on }
-        }
-        aCard.addView(alSw, Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
+        aCard.addView(Ui.text(c, "대화록·콜 피드백은 이 폰에만 저장되고 세포에는 요약(어레인지면 어레인지록)만 들어가요.", 12f, Ui.SUB), Ui.lp(c, Ui.MATCH, Ui.WRAP, 6))
         aCard.addView(Ui.button(c, "저장하고 Claude 연결 테스트") { btn ->
             prefs.clovaUrl = cUrl.text.toString()
             prefs.clovaSecret = cSecret.text.toString()

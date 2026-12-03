@@ -31,6 +31,8 @@ object OverlayPrompt {
     @Volatile var cachedCandidates: List<Candidate>? = null
 
     fun show(ctx: Context, info: CallInfo) {
+        // 폰 안 콜 리스트에 먼저 기록 (등록 안 하고 넘어가도 '미등록'으로 남음)
+        try { CallStore.ensure(ctx, info, ContactLookup.name(ctx, info.number)) } catch (_: Exception) { }
         // 통화 내용 AI 요약은 팝업이 뜨는 동시에 미리 시작 (기록하기 누를 때쯤 완료되도록)
         try { CallSummarizer.start(ctx, info) } catch (_: Exception) { }
         if (!Settings.canDrawOverlays(ctx)) {
@@ -55,7 +57,10 @@ object OverlayPrompt {
 
         val row = Ui.hbox(c)
         val prefs = Prefs(ctx)
-        row.addView(Ui.button(c, "X", primary = false) { dismiss(ctx) },
+        row.addView(Ui.button(c, "X", primary = false) {
+            dismiss(ctx)
+            Thread { CallStore.update(ctx, info) { if (it.status == CallRecord.STATUS_NEW) it.status = CallRecord.STATUS_SKIPPED } }.start()
+        },
             LinearLayout.LayoutParams(Ui.dp(c, 56), Ui.dp(c, 48)))
         row.addView(Ui.button(c, "이 번호 안 묻기", primary = false) {
             prefs.ignore(info.number)

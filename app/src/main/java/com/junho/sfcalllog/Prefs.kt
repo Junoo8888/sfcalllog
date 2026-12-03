@@ -37,6 +37,15 @@ class Prefs(context: Context) {
         get() = sp.getString("instanceUrl", "") ?: ""
         set(v) = sp.edit().putString("instanceUrl", v).apply()
 
+    var userId: String
+        get() = sp.getString("userId", "") ?: ""
+        set(v) = sp.edit().putString("userId", v).apply()
+
+    /** 월 어레인지 목표 */
+    var monthlyArrangeGoal: Int
+        get() = sp.getInt("monthlyArrangeGoal", 0)
+        set(v) = sp.edit().putInt("monthlyArrangeGoal", v.coerceIn(0, 999)).apply()
+
     var userName: String
         get() = sp.getString("userName", "") ?: ""
         set(v) = sp.edit().putString("userName", v).apply()
@@ -125,7 +134,7 @@ class Prefs(context: Context) {
 
     fun logout() {
         sp.edit().remove("accessToken").remove("refreshToken").remove("instanceUrl")
-            .remove("userName").apply()
+            .remove("userName").remove("userId").apply()
     }
 
     companion object {

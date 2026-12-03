@@ -39,7 +39,9 @@ data class CallSummary(
     val customerEmail: String = "",
     val isArrange: Boolean = false,
     val arrangeConfidence: Double = 0.0,
-    val meeting: MeetingInfo = MeetingInfo()
+    val meeting: MeetingInfo = MeetingInfo(),
+    val feedback: CallFeedback = CallFeedback(),
+    val arrangeLog: String = ""
 ) {
     /** 세포 과업 '설명' 칸에 들어갈 메모 */
     fun memo(): String = buildString {
@@ -81,8 +83,11 @@ object CallSummarizer {
     /** 통화가 끝나자마자 백그라운드로 시작 (같은 통화는 한 번만) */
     fun start(ctx: Context, info: CallInfo): SummaryJob? {
         if (!isReady(ctx)) return null
-        if (info.durationSec < Prefs(ctx).minAiSeconds) return null   // 너무 짧은 통화는 비용 절약을 위해 건너뜀
         val app = ctx.applicationContext
+        if (info.durationSec < Prefs(ctx).minAiSeconds) {            // 너무 짧은 통화는 비용 절약을 위해 건너뜀
+            CallStore.update(app, info) { it.aiNote = "통화 ${info.durationSec}초 — AI 생략" }
+            return null
+        }
         jobs[info.dateMillis]?.let { return it }
         val job = SummaryJob()
         jobs[info.dateMillis] = job
@@ -110,12 +115,48 @@ object CallSummarizer {
             } finally {
                 job.finishedAt = System.currentTimeMillis()
                 job.done = true
+                saveToStore(app, info, job)
+                flushPending(app, info)
             }
         }
         return job
     }
 
     fun get(info: CallInfo): SummaryJob? = jobs[info.dateMillis]
+
+    /** 결과를 폰 안 콜 기록에 저장 (대화 원문·피드백은 폰에만) */
+    private fun saveToStore(ctx: Context, info: CallInfo, job: SummaryJob) {
+        val r = job.result
+        CallStore.update(ctx, info) { rec ->
+            if (r == null) { rec.aiNote = job.error ?: "AI 처리 실패"; return@update }
+            rec.aiNote = ""
+            rec.brand = r.brand
+            rec.result = r.result
+            if (rec.status != CallRecord.STATUS_REGISTERED) rec.memo = r.memo()
+            rec.feedback = r.feedback
+            rec.transcript = r.transcript
+            if (r.arrangeLog.isNotBlank()) rec.arrangeLog = r.arrangeLog
+            if (r.isArrange && rec.status != CallRecord.STATUS_REGISTERED) rec.isArrange = true
+        }
+    }
+
+    private val flushLock = Any()
+
+    /**
+     * 요약이 끝나기 전에 등록한 과업 → 요약이 도착하면 과업 설명에 자동으로 붙임
+     * (등록 화면에서 "지금 등록"을 골랐을 때)
+     */
+    fun flushPending(ctx: Context, info: CallInfo) = synchronized(flushLock) {
+        val rec = CallStore.get(ctx, info.dateMillis) ?: return@synchronized
+        if (!rec.needsSummary || rec.taskId.isBlank()) return@synchronized
+        val r = jobs[info.dateMillis]?.takeIf { it.done }?.result ?: return@synchronized
+        val add = if (rec.isArrange && r.arrangeLog.isNotBlank()) r.arrangeLog else r.memo()
+        try {
+            SalesforceClient(ctx).appendTaskDescription(rec.taskId, add)
+            CallStore.update(ctx, info) { it.needsSummary = false; it.memo = add }
+        } catch (_: Exception) {
+        }
+    }
 
     // ───────────── 녹음 파일 찾기 ─────────────
 
@@ -264,7 +305,57 @@ object ClaudeAnalyzer {
 - 말투: "~함", "~했음", "~라고 함" 같은 줄임체.
 """.trimIndent()
 
-    /** 1차 분석: 나/고객 구분, 요약, 결과 분류, 어레인지 판정, 담당자·미팅 정보 추출 */
+    /** 슬랙 어레인지록: 준호님이 실제로 팀 채널에 남기는 형식 (AI 티 안 나게) */
+    val SLACK_STYLE = """
+[미팅어레인지 록] 작성법 — SDR이 팀 슬랙 채널에 직접 쓰는 메모처럼 쓴다.
+
+형식 예시 (가상의 브랜드, 형식만 참고):
+[미팅어레인지 록]
+• 브랜드: 오로라리빙 (리빙 소품)
+• 현 호스팅: 카페24 (처음부터 카페24로 구축)
+• 월거래액: 약 8천 (담당자 구두, 확인 필요)
+• 미팅 일시: 12/8(화) 14:00 / 성수 사무실 방문
+• 미팅 참석자
+    ◦ 오로라리빙: 김OO 대표(결정권자), 이OO 팀장(실무)
+    ◦ 아임웹: 엄준호(SDR), AE
+
+니즈
+1. 상세페이지 수정
+    a. 외주 맡기면 건당 일주일씩 걸림
+    b. "제가 바꾸고 싶은 게 있어도 지금 못 바꿔요"
+2. 수수료
+    a. 큰 차이 아니면 굳이 옮겨야 하나 하는 입장
+
+우려사항
+• 이전 중 주문·회원 데이터 누락 걱정
+
+제안 (준호가 말한 것)
+• 노코드라 팀장님이 직접 수정 가능하다고 전달
+• 이전 시 데이터 이관 지원, 수수료 비교 자료는 미팅 때 지참하기로 함
+
+쓰는 규칙:
+- 통화(와 세일즈포스 기록)에 나온 사실만 쓴다. 정보가 없는 항목은 줄째로 뺀다. 빈칸을 남기지 않는다.
+- 문장은 짧게, "~함", "~상태", "~단계", "~입장" 같은 메모체. 존댓말 보고서체 금지.
+- 고객 원발화는 판을 바꾸는 것만 1~3개 따옴표로.
+- 우리 측이 한 말(약속, 수치, 혜택)은 '제안' 아래에만 쓰고 고객 사실과 섞지 않는다.
+- 금지: 이모지, **굵게**, # 제목, "핵심", "요약하자면", "결론적으로", "인사이트", "시사점", "~것으로 보입니다", "~할 수 있습니다", AI가 썼다는 표시.
+- 숫자·이름·날짜는 들린 그대로. 불확실하면 "(확인 필요)".
+- 불릿은 • 와 들여쓴 ◦ 를 쓴다 (슬랙에 그대로 붙여넣을 수 있게).
+""".trimIndent()
+
+    private val FEEDBACK_GUIDE = """
+콜 피드백은 SDR 코치 입장에서 쓴다. 이 콜의 목표는 미팅 어레인지 또는 다음 접점 확보.
+보는 포인트: 오프닝 후킹, 고객 현황 질문, 결정권자 확인, 이의 제기 대응, 다음 액션·일정 확보, 말을 너무 많이 하진 않았는지.
+- good: 잘한 점 1~2개. 통화 속 구체적 장면 근거. 칭찬용 빈말 금지.
+- improve: 아쉬운 점 1~3개. "무엇을 → 어떻게 바꾸면" 형태로 구체적으로.
+- try_next: 다음 비슷한 콜에서 그대로 써볼 실제 멘트 한 문장.
+부재중·10초 내 거절처럼 판단할 내용이 없으면 빈 배열과 빈 문자열.
+""".trimIndent()
+
+    /**
+     * 한 번의 호출로: 나/고객 판별, 과업 요약, 결과 분류, 담당자·미팅 정보,
+     * 콜 피드백, 그리고 어레인지면 슬랙용 어레인지록까지
+     */
     fun analyze(ctx: Context, segments: List<Segment>, callMillis: Long = System.currentTimeMillis()): CallSummary {
         val speakers = segments.map { it.speaker }.distinct()
         val transcript = segments.joinToString("\n") { "[${it.speaker}] ${it.text}" }
@@ -276,6 +367,10 @@ object ClaudeAnalyzer {
 원칙:
 $COMMON_RULES
 
+$FEEDBACK_GUIDE
+
+$SLACK_STYLE
+
 반드시 아래 JSON 하나만 출력한다. 설명·코드블록 없이.
 {
   "me_speaker": "나에 해당하는 화자 라벨 (${speakers.joinToString(" 또는 ")})",
@@ -285,21 +380,24 @@ $COMMON_RULES
   "customer_title": "고객 직함 (들린 경우만)",
   "customer_email": "고객 이메일 (들린 경우만)",
   "result": "${RESULTS.joinToString(" / ")} 중 하나",
-  "summary": "세일즈포스 과업 메모용 2~4줄, 줄당 60자 안팎으로 짧게. 고객 현황(사용 플랫폼, 운영 방식), 고민, 관심도, 결정권자 여부, 합의 사항",
+  "summary": "세일즈포스 과업 메모용 2~4줄, 줄당 60자 안팎. 고객 현황, 고민, 관심도, 결정권자 여부, 합의 사항. 메모체(~함)",
   "next_action": "합의된 다음 액션과 날짜 (없으면 빈 문자열)",
   "is_arrange": true 또는 false (고객이 아임웹과의 미팅/화상미팅/방문에 동의하고 일시가 잡혔거나 잡기로 한 경우만 true),
   "arrange_confidence": 0.0~1.0,
-  "meeting": {"datetime": "YYYY-MM-DD HH:mm (통화 일시 기준으로 '다음주 화요일' 같은 표현을 실제 날짜로 계산. 계산이 애매하면 들린 그대로 + '확인 필요')", "type": "방문/화상/유선/미정", "place": "", "attendees": "", "agenda": ""}
+  "meeting": {"datetime": "YYYY-MM-DD HH:mm (통화 일시 기준으로 '다음주 화요일' 같은 표현을 실제 날짜로 계산. 애매하면 들린 그대로 + '확인 필요')", "type": "방문/화상/유선/미정", "place": "", "attendees": "", "agenda": ""},
+  "feedback": {"good": ["..."], "improve": ["..."], "try_next": "..."},
+  "arrange_log": "is_arrange가 true일 때만 위 [미팅어레인지 록] 작성법대로. 아니면 빈 문자열"
 }
 """.trimIndent()
 
         val callDate = java.text.SimpleDateFormat("yyyy-MM-dd(E) HH:mm", java.util.Locale.KOREA).format(java.util.Date(callMillis))
-        val text = call(ctx, system, "통화 일시: $callDate\n\n통화 대화록:\n$transcript", 4000)
+        val text = call(ctx, system, "통화 일시: $callDate\n\n통화 대화록:\n$transcript", 7000)
         val o = parseJson(text)
         val me = o.optString("me_speaker")
         val t = segments.map { (if (it.speaker == me) "나" else "고객") to it.text }
         val m = o.optJSONObject("meeting")
         val result = o.optString("result").takeIf { it in RESULTS } ?: o.optString("result")
+        val isArr = o.optBoolean("is_arrange", false)
         return CallSummary(
             summary = o.optString("summary"),
             result = result,
@@ -309,66 +407,30 @@ $COMMON_RULES
             customerName = o.optString("customer_name"),
             customerTitle = o.optString("customer_title"),
             customerEmail = o.optString("customer_email"),
-            isArrange = o.optBoolean("is_arrange", false),
+            isArrange = isArr,
             arrangeConfidence = o.optDouble("arrange_confidence", 0.0),
             meeting = MeetingInfo(
                 m?.optString("datetime").orEmpty(), m?.optString("type").orEmpty(),
                 m?.optString("place").orEmpty(), m?.optString("attendees").orEmpty(), m?.optString("agenda").orEmpty()
-            )
+            ),
+            feedback = CallFeedback.from(o.optJSONObject("feedback")),
+            arrangeLog = if (isArr) o.optString("arrange_log").trim() else ""
         )
     }
 
-    /** 2차: 세포 이력 + 이번 통화로 팀 양식 [미팅 어레인지 로그] 작성 */
-    fun arrangeLog(ctx: Context, sfHistory: String, summary: CallSummary, callMillis: Long = System.currentTimeMillis()): String {
-        val system = """
-너는 아임웹 SDR이 미팅을 잡은 뒤 AE에게 넘기는 [미팅 어레인지 로그]를 쓴다.
-AE가 최대한 많은 정보로 미팅을 준비할 수 있게, 그동안의 소통 맥락에 공백이 생기지 않도록 쓴다.
-
-작성 원칙:
-$COMMON_RULES
-- 정보가 없거나 불확실한 칸은 공란. 추측으로 채우지 않는다.
-- 모든 내용은 출처가 있어야 한다 (세일즈포스 날짜별 과업, 이번 통화).
-- 특정 인물 이야기를 회사 전체로 일반화하지 않는다.
-- 어레인지 경로는 세일즈포스 과업을 날짜순으로 빠짐없이 (부재중, 통화, 메일, 비짓, 거절, 재연락, 일정 변경까지) + 이번 통화.
-
-양식 (그대로, 마크다운 없이 텍스트로):
-[미팅 어레인지 로그]
-
-- 사전리서치
-    - 기업명:
-    - 직원수:
-    - 매출액/영업이익:
-    - 투자 현황:
-    - 카카오 플친 수:
-    - 인스타 팔로워 수:
-- 미팅 참석자
-    - 이름:
-    - 직무/직책:
-    - 페르소나:
-    - 어레인지 경로:
-- 미팅 기대치(고객과 합의된 미팅 아젠다)
-    - 일시:
-    - 아젠다:
-    - 고객이 축소/제외 요청한 것:
-    - 미팅의 전제:
-- 현황 및 페인포인트 or 후킹 메시지
-    - 현황:
-    - 페인포인트:
-    - 후킹 메시지:
-- SDR이 생각한 세일즈포인트 (스터디용)
-    - 미팅 목표:
-    - 공략 대상:
-    - 연결 흐름:
-    - 하지 말아야 할 것:
-    - AE가 사실관계를 맞춰야 할 우리 측 발언:
-""".trimIndent()
+    /**
+     * 어레인지 체크를 직접 했는데 AI가 어레인지로 안 본 경우에만 쓰는 추가 호출 (드묾).
+     * 세포 이력이 있으면 함께 참고.
+     */
+    fun slackArrangeLog(ctx: Context, transcript: List<Pair<String, String>>, memo: String, sfHistory: String, callMillis: Long): String {
+        val system = "너는 아임웹 SDR이다. 방금 통화로 미팅이 잡혔고, 팀 슬랙 채널에 남길 어레인지록을 쓴다.\n\n원칙:\n$COMMON_RULES\n\n$SLACK_STYLE\n\n어레인지록 본문만 출력한다."
         val user = buildString {
-            append("## 세일즈포스 기록\n").append(sfHistory.ifBlank { "(기록 없음)" }).append("\n\n")
-            append("## 이번 통화 일시\n").append(java.text.SimpleDateFormat("yyyy-MM-dd(E) HH:mm", java.util.Locale.KOREA).format(java.util.Date(callMillis))).append("\n\n")
-            append("## 이번 통화 요약\n").append(summary.memo()).append("\n\n")
-            append("## 이번 통화 대화록\n").append(summary.transcriptText().take(30000))
+            append("## 통화 일시\n").append(java.text.SimpleDateFormat("yyyy-MM-dd(E) HH:mm", java.util.Locale.KOREA).format(java.util.Date(callMillis))).append("\n\n")
+            if (sfHistory.isNotBlank()) append("## 세일즈포스 기록\n").append(sfHistory.take(20000)).append("\n\n")
+            if (memo.isNotBlank()) append("## 통화 메모\n").append(memo).append("\n\n")
+            append("## 대화록\n").append(transcript.joinToString("\n") { "${it.first}: ${it.second}" }.take(30000))
         }
-        return call(ctx, system, user, 8000).trim()
+        return call(ctx, system, user, 6000).trim()
     }
 
     /** 설정 화면 '연결 테스트' */
